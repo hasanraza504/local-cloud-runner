@@ -23,8 +23,14 @@ Recipes (recipes/*.sh in the harness): cmd, npm, tsc, jest, vitest, suite, cargo
 
 Installed under another name (cloud-run-local on the owner's Mac), the client keeps its own
 config, keys and cache mirror: ~/.config/cloud-runner-local/ and ~/.cache/cloud-runner-local/.
+
+Private mode (a runner with a "job_recipient" in its config): the source, ref, recipe and
+arguments are sent encrypted for the harness's job key, so the public log shows none of them, and
+cache names are hashes. Local changes, unpushed commits and folders that are not on GitHub are
+uploaded encrypted (never pushed as a ref), so REPO may be any folder.
 """
 import argparse
+import base64
 import glob
 import hashlib
 import json
@@ -61,6 +67,7 @@ def runner_config(name):
         die(f"no runner {name!r}; have {', '.join(cfg['runners'])}")
     r = dict(cfg["runners"][name], name=name)
     r["key"] = os.path.expanduser(r["key"])
+    r["private"] = bool(r.get("job_recipient"))
     return r
 
 
@@ -195,9 +202,101 @@ def summarize(out, shards):
     return s
 
 
-def cache_name(repo, recipe, args, platform, shard, total):
-    argh = hashlib.sha256(args.encode()).hexdigest()[:8]
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def cache_prefix(repo, private):
+    return f"{sha(repo)[:16]}--" if private else repo.replace("/", "_") + "--"
+
+
+def cache_name(repo, recipe, args, platform, shard, total, private=False):
+    """The same name as the harness's lib/cache_name.py."""
+    if private:
+        return f"{sha(repo)[:16]}--{sha(recipe + chr(10) + args)[:8]}--{platform}--s{shard}of{total}.tgz.age"
+    argh = sha(args)[:8]
     return f"{repo.replace('/', '_')}--{recipe}--{argh}--{platform}--s{shard}of{total}.tgz.age"
+
+
+def encrypt(data, recipient):
+    p = subprocess.run(["age", "-r", recipient], input=data, capture_output=True)
+    if p.returncode:
+        die(f"age: {p.stderr.decode()[:200]}")
+    return p.stdout
+
+
+# Left out of an uploaded folder that is not a git checkout: rebuilt by the recipes.
+SKIP_DIRS = {".git", "node_modules", "target", ".build", "__pycache__", ".venv", "venv", "DerivedData"}
+
+
+def folder_archive(d):
+    """The source to upload: a git checkout's working tree as a snapshot commit would hold it
+    (tracked and untracked files, not ignored ones), or a plain folder without build output."""
+    buf = tempfile.SpooledTemporaryFile(max_size=64 << 20)
+    inside = subprocess.run(["git", "-C", d, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if inside.returncode == 0 and os.path.realpath(inside.stdout.strip()) == os.path.realpath(d):
+        with tempfile.TemporaryDirectory() as t:
+            env = dict(os.environ, GIT_INDEX_FILE=os.path.join(t, "index"))
+            has_head = subprocess.run(["git", "-C", d, "rev-parse", "-q", "--verify", "HEAD"], capture_output=True).returncode == 0
+            if has_head:
+                git(d, "read-tree", "HEAD", env=env)
+            git(d, "add", "-A", env=env)
+            tree = git(d, "write-tree", env=env)
+        p = subprocess.run(["git", "-C", d, "archive", "--format=tar.gz", tree], capture_output=True)
+        if p.returncode:
+            die(f"git archive: {p.stderr.decode()[:200]}")
+        buf.write(p.stdout)
+    else:
+        with tarfile.open(fileobj=buf, mode="w:gz") as t:
+            for root, dirs, files in os.walk(d):
+                dirs[:] = [x for x in dirs if x not in SKIP_DIRS and not os.path.islink(os.path.join(root, x))]
+                for f in files:
+                    p = os.path.join(root, f)
+                    t.add(p, arcname=os.path.relpath(p, d), recursive=False)
+    buf.seek(0)
+    return buf.read()
+
+
+def upload_source(r, d, rid):
+    data = folder_archive(d)
+    if len(data) > 1900 << 20:
+        die(f"{d} is {len(data) >> 20} MB packed; the limit is 1900 MB (commit and push, then use --ref)")
+    name = f"{rid}.tgz.age"
+    with tempfile.TemporaryDirectory() as t:
+        f = os.path.join(t, name)
+        open(f, "wb").write(encrypt(data, r["job_recipient"]))
+        if gh(["release", "view", "jobs", "-R", r["harness"]], r["gh_user"], check=False).returncode:
+            gh(["release", "create", "jobs", "-R", r["harness"], "--prerelease", "--title", "Job uploads",
+                "--notes", "Encrypted sources uploaded for single runs (age), deleted after each run."], r["gh_user"], check=False)
+        gh(["release", "upload", "jobs", f, "-R", r["harness"], "--clobber"], r["gh_user"])
+    print(f"  source: uploaded {len(data) >> 10} KB, encrypted", file=sys.stderr)
+    return name
+
+
+def delete_upload(r, name):
+    p = gh(["api", f"repos/{r['harness']}/releases/tags/jobs", "--jq", f'.assets[] | select(.name == "{name}") | .id'],
+           r["gh_user"], check=False)
+    for asset in p.stdout.split():
+        gh(["api", "-X", "DELETE", f"repos/{r['harness']}/releases/assets/{asset}"], r["gh_user"], check=False)
+
+
+def private_source(r, a, rid):
+    """(repo, ref, upload): what the job names as its source, for a private-mode runner."""
+    if a.ref:
+        return a.repo, a.ref, None
+    if a.repo != "." and os.path.isdir(a.repo) and not a.dir:
+        a.dir, a.repo = a.repo, "."
+    d = os.path.abspath(a.dir or ".")
+    origin = subprocess.run(["git", "-C", d, "remote", "get-url", "origin"], capture_output=True, text=True)
+    m = re.search(r"github\.com[:/](.+?)(\.git)?$", origin.stdout.strip()) if origin.returncode == 0 else None
+    repo = a.repo if a.repo != "." else (m.group(1) if m else f"dir:{d}")
+    if m and a.repo == ".":
+        head = subprocess.run(["git", "-C", d, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        dirty = git(d, "status", "--porcelain", "--untracked-files=normal")
+        reader = r["gh_user"] if gh(["api", f"repos/{repo}", "-q", ".private"], r["gh_user"], check=False).stdout.strip() == "false" else user_with(repo, "pull")
+        if head and not dirty and reader and gh(["api", f"repos/{repo}/commits/{head}", "-q", ".sha"], reader, check=False).returncode == 0:
+            return repo, head, None
+    return repo, "", upload_source(r, d, rid)
 
 
 def platform_of(image):
@@ -268,7 +367,7 @@ def cache_pull(r, prefix="", since=None, quiet=False):
 
 def cmd_cache(a):
     r = runner_config(a.runner)
-    prefix = a.repo.replace("/", "_") + "--" if a.repo else ""
+    prefix = cache_prefix(a.repo, r["private"]) if a.repo else ""
     if a.action == "list":
         mirror = mirror_dir(r)
         for n, x in sorted(release_assets(r).items()):
@@ -293,7 +392,11 @@ def cmd_cache(a):
 def cmd_run(a):
     r = runner_config(a.runner)
     rid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
-    if a.ref:
+    upload = None
+    if r["private"]:
+        repo, ref, upload = private_source(r, a, rid)
+        cleanup = None
+    elif a.ref:
         repo, ref, cleanup = a.repo, a.ref, None
     else:
         # REPO may be ".", a directory (a checkout of the source), or OWNER/REPO with --dir.
@@ -305,11 +408,17 @@ def cmd_run(a):
     shards = list(range(1, a.shards + 1))
     args = " ".join(a.args).strip()
     started = time.time()
-    print(f"{TOOL} {rid}: {repo}@{ref[:40]} recipe={a.recipe} shards={a.shards} os={a.os}", file=sys.stderr)
-    fields = {"repo": repo, "ref": ref, "recipe": a.recipe, "args": args, "shards": json.dumps(shards),
-              "os": a.os, "node": a.node, "timeout": str(a.timeout), "correlation": rid,
-              "cache": "off" if a.no_cache else "on"}
-    names = [cache_name(repo, a.recipe, args, platform_of(a.os), n, a.shards) for n in shards]
+    print(f"{TOOL} {rid}: {repo}@{(ref or 'upload')[:40]} recipe={a.recipe} shards={a.shards} os={a.os}", file=sys.stderr)
+    if r["private"]:
+        job = {"repo": repo, "ref": ref, "recipe": a.recipe, "args": args, "node": a.node,
+               "cache": "off" if a.no_cache else "on", "upload": upload or ""}
+        sealed = base64.b64encode(encrypt(json.dumps(job).encode(), r["job_recipient"])).decode()
+        fields = {"job": sealed, "shards": json.dumps(shards), "os": a.os, "timeout": str(a.timeout), "correlation": rid}
+    else:
+        fields = {"repo": repo, "ref": ref, "recipe": a.recipe, "args": args, "shards": json.dumps(shards),
+                  "os": a.os, "node": a.node, "timeout": str(a.timeout), "correlation": rid,
+                  "cache": "off" if a.no_cache else "on"}
+    names = [cache_name(repo, a.recipe, args, platform_of(a.os), n, a.shards, r["private"]) for n in shards]
     if not a.no_cache:
         cache_push(r, names)
     dispatched_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -365,6 +474,8 @@ def cmd_run(a):
             prefix = names[0].split("--s")[0]
             cache_pull(r, prefix, since=dispatched_at)
     finally:
+        if upload:
+            delete_upload(r, upload)
         if cleanup:
             subprocess.run(["git", "push", "-q", cleanup[0], f":{cleanup[1]}"], capture_output=True)
     s = summarize(out, shards)

@@ -1,24 +1,15 @@
 name: Run
 run-name: ${{ inputs.correlation }}
-# Runs one recipe on a source repository, split over shards. Nothing about the source reaches
-# the public log or the public artifacts: run steps are silent, and the result is encrypted for
-# the owner. Dispatched by the `cloud-run` client on inf; manual dispatch only.
+# Runs one job on a source, split over shards. Nothing about the job reaches the public log or the
+# public artifacts: the source, ref, recipe and arguments arrive encrypted for the runner's job key,
+# run steps are silent, and the result is encrypted for the owner. Dispatched by the
+# `cloud-run-local` client on the owner's Mac; manual dispatch only.
 on:
   workflow_dispatch:
     inputs:
-      repo:
-        description: owner/name of the source repository
+      job:
+        description: the job (source, ref, recipe, arguments), age-encrypted for JOB_AGE_KEY, base64
         required: true
-      ref:
-        description: commit SHA or full ref to check out
-        required: true
-      recipe:
-        description: recipe name (recipes/<name>.sh)
-        required: true
-      args:
-        description: arguments for the recipe
-        required: false
-        default: ""
       shards:
         description: JSON list of shard numbers, for example [1,2,3]
         required: false
@@ -27,10 +18,6 @@ on:
         description: runner image
         required: false
         default: ubuntu-latest
-      node:
-        description: Node.js version, auto (the source's .nvmrc, .node-version or engines.node), or none
-        required: false
-        default: auto
       timeout:
         description: minutes per shard
         required: false
@@ -38,10 +25,6 @@ on:
       correlation:
         description: the client's run id, used as the run name
         required: true
-      cache:
-        description: on (restore and save the caches) or off
-        required: false
-        default: "on"
 permissions:
   # write: shards upload their encrypted build cache to the `cache` release.
   contents: write
@@ -71,6 +54,7 @@ jobs:
           bin="$RUNNER_TEMP/silent-bin"; mkdir -p "$bin" "$RUNNER_TEMP/silent"
           case "$RUNNER_OS-$RUNNER_ARCH" in
             Linux-X64) a=linux-amd64; sum=7df45a6cc87d4da11cc03a539a7470c15b1041ab2b396af088fe9990f7c79d50;;
+            Linux-ARM64) a=linux-arm64; sum=57fd79a7ece5fe501f351b9dd51a82fbee1ea8db65a8839db17f5c080245e99f;;
             macOS-ARM64) a=darwin-arm64; sum=cf79875bd5970dc2dac60c87fa50cee1ff1f9a41b0eb273f65e174aff37c367a;;
             macOS-X64) a=darwin-amd64; sum=424e1d64438a730626540b2e01e98d132a64214442ca9465b3e82336d12e633e;;
             *) echo "::error::silent logs: no age build for $RUNNER_OS-$RUNNER_ARCH"; exit 1;;
@@ -98,29 +82,52 @@ jobs:
         with:
           path: harness
           persist-credentials: false
-      - name: Pick the source key
-        id: src
+      - name: Read the job
+        id: job
         env:
-          REPO: ${{ inputs.repo }}
+          JOB: ${{ inputs.job }}
+          JOB_AGE_KEY: ${{ secrets.JOB_AGE_KEY }}
         run: |
-          [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error::repo must be owner/name"; exit 1; }
-          echo "secret=SRC_KEY_$(printf '%s' "$REPO" | tr 'a-z' 'A-Z' | tr -c 'A-Z0-9' '_')" >> "$GITHUB_OUTPUT"
-      - name: Check out the source
-        uses: actions/checkout@v4
-        with:
-          repository: ${{ inputs.repo }}
-          ref: ${{ inputs.ref }}
-          # A private repository needs its read-only deploy key (cloud-run add-source); a public
-          # one is read with the job token.
-          ssh-key: ${{ secrets[steps.src.outputs.secret] }}
-          path: src
-          persist-credentials: false
+          [ -n "$JOB_AGE_KEY" ] || { echo "::error::JOB_AGE_KEY is not set"; exit 1; }
+          umask 077; d="$RUNNER_TEMP/job"; mkdir -p "$d"
+          printf '%s\n' "$JOB_AGE_KEY" > "$d/key"
+          printf '%s' "$JOB" | base64 -d > "$d/job.age" || { echo "::error::the job is not base64"; exit 1; }
+          "$RUNNER_TEMP/silent-bin/age" -d -i "$d/key" -o "$d/job.json" "$d/job.age" || { echo "::error::the job cannot be decrypted"; exit 1; }
+          rm -f "$d/job.age"
+          python3 harness/lib/job.py "$d/job.json" "$d" "$GITHUB_OUTPUT" || { echo "::error::the job is not valid"; exit 1; }
+      - name: Get the source
+        env:
+          # A private repository needs its read-only deploy key (cloud-run add-source).
+          SRC_KEY: ${{ secrets[steps.job.outputs.secret] }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          d="$RUNNER_TEMP/job"; src="$GITHUB_WORKSPACE/src"; mkdir -p "$src"
+          if [ -s "$d/upload" ]; then
+            # Local changes or a folder that is not on GitHub: an encrypted upload from the client.
+            name=$(cat "$d/upload")
+            gh release download jobs -R "$GITHUB_REPOSITORY" -p "$name" -D "$d/dl"
+            "$RUNNER_TEMP/silent-bin/age" -d -i "$d/key" "$d/dl/$name" | tar -xzf - -C "$src"
+            rm -rf "$d/dl"
+            echo "source from the upload"
+          else
+            repo=$(cat "$d/repo"); ref=$(cat "$d/ref")
+            git -C "$src" init -q
+            if [ -n "$SRC_KEY" ]; then
+              printf '%s\n' "$SRC_KEY" > "$d/src.key"; chmod 600 "$d/src.key"
+              export GIT_SSH_COMMAND="ssh -i $d/src.key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+              url="git@github.com:$repo.git"
+            else
+              url="https://github.com/$repo.git"
+            fi
+            git -C "$src" fetch -q --depth 1 "$url" "$ref"
+            git -C "$src" checkout -q FETCH_HEAD
+            rm -f "$d/src.key"
+            echo "source cloned"
+          fi
       - name: Pick the Node.js version
         id: node
-        env:
-          WANT: ${{ inputs.node }}
         run: |
-          v="$WANT"
+          v=$(cat "$RUNNER_TEMP/job/node")
           if [ "$v" = auto ]; then
             for f in src/.nvmrc src/.node-version; do
               if [ -f "$f" ]; then v=$(tr -d ' v\n\r' < "$f"); break; fi
@@ -129,7 +136,8 @@ jobs:
           if [ "$v" = auto ] && [ -f src/package.json ]; then
             v=$(python3 -c 'import json, re; e = json.load(open("src/package.json")).get("engines", {}).get("node", ""); m = re.fullmatch(r"[~^=v ]*(\d+(\.\d+){0,2})", e.strip()); print(m.group(1) if m else "22")')
           fi
-          [ "$v" = auto ] && v=22
+          # No package.json: Node.js is not needed.
+          [ "$v" = auto ] && v=none
           echo "version=$v" >> "$GITHUB_OUTPUT"
       - name: Set up Node.js
         if: steps.node.outputs.version != 'none' && hashFiles('src/package-lock.json') != ''
@@ -145,7 +153,7 @@ jobs:
           node-version: ${{ steps.node.outputs.version }}
       - name: Restore node_modules
         id: nm
-        if: inputs.cache != 'off' && hashFiles('src/package-lock.json') != ''
+        if: steps.job.outputs.cache != 'off' && hashFiles('src/package-lock.json') != ''
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -153,19 +161,16 @@ jobs:
             src/apps/*/node_modules
             src/packages/*/node_modules
             src/tools/*/node_modules
-          key: nm2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.repo }}-node${{ steps.node.outputs.version }}-${{ hashFiles('src/package-lock.json', 'src/tools/*/package-lock.json') }}
+          key: nm2-${{ runner.os }}-${{ runner.arch }}-${{ steps.job.outputs.source }}-node${{ steps.node.outputs.version }}-${{ hashFiles('src/package-lock.json', 'src/tools/*/package-lock.json') }}
       - name: Restore the build cache
         id: bc
-        if: inputs.cache != 'off'
+        if: steps.job.outputs.cache != 'off'
         env:
           GH_TOKEN: ${{ github.token }}
           CACHE_AGE_KEY: ${{ secrets.CACHE_AGE_KEY }}
-          REPO: ${{ inputs.repo }}
-          RECIPE: ${{ inputs.recipe }}
-          ARGS: ${{ inputs.args }}
         run: |
-          c="$RUNNER_TEMP/cache"; mkdir -p "$c"
-          name=$(python3 harness/lib/cache_name.py "$REPO" "$RECIPE" "$ARGS" "$RUNNER_OS-$RUNNER_ARCH" "$SHARD_INDEX" "$SHARD_TOTAL")
+          c="$RUNNER_TEMP/cache"; d="$RUNNER_TEMP/job"; mkdir -p "$c"
+          name=$(python3 harness/lib/cache_name.py "$(cat "$d/repo")" "$(cat "$d/recipe")" "$(cat "$d/args")" "$RUNNER_OS-$RUNNER_ARCH" "$SHARD_INDEX" "$SHARD_TOTAL")
           echo "name=$name" >> "$GITHUB_OUTPUT"
           if [ -n "$CACHE_AGE_KEY" ] && gh release download cache -R "$GITHUB_REPOSITORY" -p "$name" -D "$RUNNER_TEMP/bc" 2>/dev/null; then
             umask 077; printf '%s\n' "$CACHE_AGE_KEY" > "$RUNNER_TEMP/cache.key"
@@ -179,15 +184,16 @@ jobs:
       - name: Run the recipe
         id: recipe
         env:
-          RECIPE: ${{ inputs.recipe }}
-          ARGS: ${{ inputs.args }}
           NM_HIT: ${{ steps.nm.outputs.cache-hit }}
         run: |
+          d="$RUNNER_TEMP/job"
+          RECIPE=$(cat "$d/recipe"); ARGS=$(cat "$d/args"); export ARGS
           [[ "$RECIPE" =~ ^[a-z0-9-]+$ && -f "harness/recipes/$RECIPE.sh" ]] || { echo "::error::unknown recipe"; exit 1; }
           export SRC="$GITHUB_WORKSPACE/src" OUT="$RUNNER_TEMP/out" CI=true HARNESS="$GITHUB_WORKSPACE/harness"
-          # Build caches (jest, tsbuildinfo, eslint, jarvis-ci suites) live here between runs.
+          # Build caches (jest, tsbuildinfo, eslint, cargo, swift, jarvis-ci suites) live here between runs.
           export CACHE="$RUNNER_TEMP/cache" JARVIS_CI_CACHE="$RUNNER_TEMP/cache"
           mkdir -p "$OUT" "$CACHE"
+          rm -f "$d/key"
           start=$(date +%s)
           set +e
           (cd "$SRC" && bash -eo pipefail "$GITHUB_WORKSPACE/harness/recipes/$RECIPE.sh")
@@ -226,6 +232,7 @@ jobs:
         env:
           RESULT_RECIPIENT: ${{ vars.RESULT_RECIPIENT }}
         run: |
+          rm -rf "$RUNNER_TEMP/job"
           mkdir -p "$RUNNER_TEMP/out"
           tar -C "$RUNNER_TEMP/out" -czf "$RUNNER_TEMP/result.tgz" .
           "$RUNNER_TEMP/silent-bin/age" -r "$RESULT_RECIPIENT" -o "$RUNNER_TEMP/result.tgz.age" "$RUNNER_TEMP/result.tgz"
@@ -243,7 +250,7 @@ jobs:
           CODE: ${{ steps.recipe.outputs.code }}
         run: exit "${CODE:-1}"
       - name: Private log
-        # silent-runs v2: encrypt this job's step output for the owner (read it on inf with silent-log)
+        # silent-runs v2: encrypt this job's step output for the owner (read it with cloud-run-local logs)
         if: always()
         shell: bash
         env:
