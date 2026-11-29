@@ -1,0 +1,265 @@
+name: Run
+run-name: ${{ inputs.correlation }}
+# Runs one recipe on a source repository, split over shards. Nothing about the source reaches
+# the public log or the public artifacts: run steps are silent, and the result is encrypted for
+# the owner. Dispatched by the `cloud-run` client on inf; manual dispatch only.
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: owner/name of the source repository
+        required: true
+      ref:
+        description: commit SHA or full ref to check out
+        required: true
+      recipe:
+        description: recipe name (recipes/<name>.sh)
+        required: true
+      args:
+        description: arguments for the recipe
+        required: false
+        default: ""
+      shards:
+        description: JSON list of shard numbers, for example [1,2,3]
+        required: false
+        default: "[1]"
+      os:
+        description: runner image
+        required: false
+        default: ubuntu-latest
+      node:
+        description: Node.js version, auto (the source's .nvmrc, .node-version or engines.node), or none
+        required: false
+        default: auto
+      timeout:
+        description: minutes per shard
+        required: false
+        default: "60"
+      correlation:
+        description: the client's run id, used as the run name
+        required: true
+      cache:
+        description: on (restore and save the caches) or off
+        required: false
+        default: "on"
+permissions:
+  # write: shards upload their encrypted build cache to the `cache` release.
+  contents: write
+defaults:
+  run:
+    # silent-runs v2: every run step goes through the silent shell
+    shell: silent {0}
+
+jobs:
+  run:
+    name: shard ${{ matrix.shard }}
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: ${{ fromJSON(inputs.timeout) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.shards) }}
+    env:
+      SHARD_INDEX: ${{ matrix.shard }}
+      SHARD_TOTAL: ${{ strategy.job-total }}
+    steps:
+      - name: Silent logs
+        # silent-runs v2: later run steps keep their output in a private, encrypted log
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/silent-bin"; mkdir -p "$bin" "$RUNNER_TEMP/silent"
+          case "$RUNNER_OS-$RUNNER_ARCH" in
+            Linux-X64) a=linux-amd64; sum=7df45a6cc87d4da11cc03a539a7470c15b1041ab2b396af088fe9990f7c79d50;;
+            macOS-ARM64) a=darwin-arm64; sum=cf79875bd5970dc2dac60c87fa50cee1ff1f9a41b0eb273f65e174aff37c367a;;
+            macOS-X64) a=darwin-amd64; sum=424e1d64438a730626540b2e01e98d132a64214442ca9465b3e82336d12e633e;;
+            *) echo "::error::silent logs: no age build for $RUNNER_OS-$RUNNER_ARCH"; exit 1;;
+          esac
+          curl -fsSL --retry 3 -o "$bin/age.tgz" "https://github.com/FiloSottile/age/releases/download/v1.2.1/age-v1.2.1-$a.tar.gz"
+          echo "$sum  $bin/age.tgz" | shasum -a 256 -c - >/dev/null
+          tar -xzf "$bin/age.tgz" -C "$bin" --strip-components=1 age/age
+          sudo tee /usr/local/bin/silent >/dev/null <<'SILENT'
+          #!/usr/bin/env bash
+          # silent: runs one workflow step with its output kept out of the public log. The output goes
+          # to $RUNNER_TEMP/silent/log, which the job's last step encrypts for the owner. Only masks,
+          # the workflow's own ::error::/::warning:: lines and the exit code reach the public log.
+          dir="$RUNNER_TEMP/silent"; mkdir -p "$dir"; log="$dir/log"; touch "$log"
+          start=$(wc -c <"$log")
+          printf '\n===== %s %s\n' "$(date -u +%FT%TZ)" "${GITHUB_ACTION:-step}" >>"$log"
+          GITHUB_STEP_SUMMARY="$dir/summary.md" bash --noprofile --norc -eo pipefail "$1" >>"$log" 2>&1
+          code=$?
+          tail -c +$((start + 1)) "$log" | awk '/^::add-mask::/ { print; next } /^::(error|warning|notice)[ :]/ { print substr($0, 1, 400) }'
+          echo "exit $code"
+          exit $code
+          SILENT
+          sudo chmod 755 /usr/local/bin/silent
+      - name: Check out the recipes
+        uses: actions/checkout@v4
+        with:
+          path: harness
+          persist-credentials: false
+      - name: Pick the source key
+        id: src
+        env:
+          REPO: ${{ inputs.repo }}
+        run: |
+          [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "::error::repo must be owner/name"; exit 1; }
+          echo "secret=SRC_KEY_$(printf '%s' "$REPO" | tr 'a-z' 'A-Z' | tr -c 'A-Z0-9' '_')" >> "$GITHUB_OUTPUT"
+      - name: Check out the source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.repo }}
+          ref: ${{ inputs.ref }}
+          # A private repository needs its read-only deploy key (cloud-run add-source); a public
+          # one is read with the job token.
+          ssh-key: ${{ secrets[steps.src.outputs.secret] }}
+          path: src
+          persist-credentials: false
+      - name: Pick the Node.js version
+        id: node
+        env:
+          WANT: ${{ inputs.node }}
+        run: |
+          v="$WANT"
+          if [ "$v" = auto ]; then
+            for f in src/.nvmrc src/.node-version; do
+              if [ -f "$f" ]; then v=$(tr -d ' v\n\r' < "$f"); break; fi
+            done
+          fi
+          if [ "$v" = auto ] && [ -f src/package.json ]; then
+            v=$(python3 -c 'import json, re; e = json.load(open("src/package.json")).get("engines", {}).get("node", ""); m = re.fullmatch(r"[~^=v ]*(\d+(\.\d+){0,2})", e.strip()); print(m.group(1) if m else "22")')
+          fi
+          [ "$v" = auto ] && v=22
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: Set up Node.js
+        if: steps.node.outputs.version != 'none' && hashFiles('src/package-lock.json') != ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.node.outputs.version }}
+          cache: npm
+          cache-dependency-path: src/package-lock.json
+      - name: Set up Node.js (no lockfile)
+        if: steps.node.outputs.version != 'none' && hashFiles('src/package-lock.json') == ''
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.node.outputs.version }}
+      - name: Restore node_modules
+        id: nm
+        if: inputs.cache != 'off' && hashFiles('src/package-lock.json') != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            src/node_modules
+            src/apps/*/node_modules
+            src/packages/*/node_modules
+            src/tools/*/node_modules
+          key: nm2-${{ runner.os }}-${{ runner.arch }}-${{ inputs.repo }}-node${{ steps.node.outputs.version }}-${{ hashFiles('src/package-lock.json', 'src/tools/*/package-lock.json') }}
+      - name: Restore the build cache
+        id: bc
+        if: inputs.cache != 'off'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_AGE_KEY: ${{ secrets.CACHE_AGE_KEY }}
+          REPO: ${{ inputs.repo }}
+          RECIPE: ${{ inputs.recipe }}
+          ARGS: ${{ inputs.args }}
+        run: |
+          c="$RUNNER_TEMP/cache"; mkdir -p "$c"
+          name=$(python3 harness/lib/cache_name.py "$REPO" "$RECIPE" "$ARGS" "$RUNNER_OS-$RUNNER_ARCH" "$SHARD_INDEX" "$SHARD_TOTAL")
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          if [ -n "$CACHE_AGE_KEY" ] && gh release download cache -R "$GITHUB_REPOSITORY" -p "$name" -D "$RUNNER_TEMP/bc" 2>/dev/null; then
+            umask 077; printf '%s\n' "$CACHE_AGE_KEY" > "$RUNNER_TEMP/cache.key"
+            "$RUNNER_TEMP/silent-bin/age" -d -i "$RUNNER_TEMP/cache.key" "$RUNNER_TEMP/bc/$name" | tar -xzf - -C "$c"
+            rm -rf "$RUNNER_TEMP/cache.key" "$RUNNER_TEMP/bc"
+            echo "build cache restored: $(du -sh "$c" | cut -f1)"
+          else
+            echo "no build cache yet"
+          fi
+          echo "before=$(python3 harness/lib/cache_id.py "$c")" >> "$GITHUB_OUTPUT"
+      - name: Run the recipe
+        id: recipe
+        env:
+          RECIPE: ${{ inputs.recipe }}
+          ARGS: ${{ inputs.args }}
+          NM_HIT: ${{ steps.nm.outputs.cache-hit }}
+        run: |
+          [[ "$RECIPE" =~ ^[a-z0-9-]+$ && -f "harness/recipes/$RECIPE.sh" ]] || { echo "::error::unknown recipe"; exit 1; }
+          export SRC="$GITHUB_WORKSPACE/src" OUT="$RUNNER_TEMP/out" CI=true HARNESS="$GITHUB_WORKSPACE/harness"
+          # Build caches (jest, tsbuildinfo, eslint, jarvis-ci suites) live here between runs.
+          export CACHE="$RUNNER_TEMP/cache" JARVIS_CI_CACHE="$RUNNER_TEMP/cache"
+          mkdir -p "$OUT" "$CACHE"
+          start=$(date +%s)
+          set +e
+          (cd "$SRC" && bash -eo pipefail "$GITHUB_WORKSPACE/harness/recipes/$RECIPE.sh")
+          code=$?
+          set -e
+          printf '{"shard":%s,"total":%s,"exit":%s,"seconds":%s,"os":"%s"}\n' \
+            "$SHARD_INDEX" "$SHARD_TOTAL" "$code" "$(( $(date +%s) - start ))" "$RUNNER_OS" > "$OUT/meta.json"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+      - name: Save the build cache
+        if: always() && steps.bc.outcome == 'success' && steps.recipe.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CACHE_RECIPIENT: ${{ vars.CACHE_RECIPIENT }}
+          NAME: ${{ steps.bc.outputs.name }}
+          BEFORE: ${{ steps.bc.outputs.before }}
+        run: |
+          c="$RUNNER_TEMP/cache"
+          now=$(python3 harness/lib/cache_id.py "$c")
+          if [ -z "$CACHE_RECIPIENT" ] || [ "$now" = "$BEFORE" ] || [ -z "$(ls -A "$c")" ]; then echo "build cache unchanged"; exit 0; fi
+          tar -C "$c" -cf - . | gzip -1 | "$RUNNER_TEMP/silent-bin/age" -r "$CACHE_RECIPIENT" -o "$RUNNER_TEMP/$NAME"
+          gh release upload cache "$RUNNER_TEMP/$NAME" -R "$GITHUB_REPOSITORY" --clobber
+          echo "build cache saved: $(du -h "$RUNNER_TEMP/$NAME" | cut -f1)"
+          rm -f "$RUNNER_TEMP/$NAME"
+      - name: Save node_modules
+        if: always() && steps.nm.outcome == 'success' && steps.nm.outputs.cache-hit != 'true' && hashFiles('src/node_modules/.package-lock.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            src/node_modules
+            src/apps/*/node_modules
+            src/packages/*/node_modules
+            src/tools/*/node_modules
+          key: ${{ steps.nm.outputs.cache-primary-key }}
+      - name: Encrypt the result
+        if: always()
+        env:
+          RESULT_RECIPIENT: ${{ vars.RESULT_RECIPIENT }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          tar -C "$RUNNER_TEMP/out" -czf "$RUNNER_TEMP/result.tgz" .
+          "$RUNNER_TEMP/silent-bin/age" -r "$RESULT_RECIPIENT" -o "$RUNNER_TEMP/result.tgz.age" "$RUNNER_TEMP/result.tgz"
+          rm -rf "$RUNNER_TEMP/out" "$RUNNER_TEMP/result.tgz"
+      - name: Upload the result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ matrix.shard }}
+          path: ${{ runner.temp }}/result.tgz.age
+          if-no-files-found: ignore
+          retention-days: 3
+      - name: Exit with the recipe's code
+        env:
+          CODE: ${{ steps.recipe.outputs.code }}
+        run: exit "${CODE:-1}"
+      - name: Private log
+        # silent-runs v2: encrypt this job's step output for the owner (read it on inf with silent-log)
+        if: always()
+        shell: bash
+        env:
+          SILENT_LOG_RECIPIENT: ${{ vars.SILENT_LOG_RECIPIENT }}
+        run: |
+          d="$RUNNER_TEMP/silent"; mkdir -p "$d"; touch "$d/log"
+          if [ -f "$d/summary.md" ]; then { printf '\n===== step summaries\n'; cat "$d/summary.md"; } >>"$d/log"; fi
+          [ -x "$RUNNER_TEMP/silent-bin/age" ] && [ -n "$SILENT_LOG_RECIPIENT" ] || { echo "::warning::private log not encrypted (age or SILENT_LOG_RECIPIENT missing); it is discarded"; rm -rf "$d"; exit 0; }
+          tar -C "$d" -czf "$RUNNER_TEMP/silent-log.tgz" .
+          "$RUNNER_TEMP/silent-bin/age" -r "$SILENT_LOG_RECIPIENT" -o "$RUNNER_TEMP/silent-log.tgz.age" "$RUNNER_TEMP/silent-log.tgz"
+          rm -rf "$d" "$RUNNER_TEMP/silent-log.tgz"
+      - name: Upload private log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: silent-log-${{ github.job }}-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/silent-log.tgz.age
+          if-no-files-found: ignore
+          retention-days: 7
